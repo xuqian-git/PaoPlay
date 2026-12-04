@@ -15,7 +15,7 @@ internal class MicrophoneCaptureStats(
 ) {
     private val type = typeAndSource(config.audioType).first
     private val format = format(config)
-    private var metadata = metadata(config)
+    @Volatile private var metadata = metadata(config)
     private var windowStart = nowNs()
     private var readStart = windowStart
     private var capturedBytes = 0L
@@ -37,8 +37,9 @@ internal class MicrophoneCaptureStats(
         emit("Microphone: start $metadata routedDeviceType=${routeType ?: "unknown"}")
     }
 
-    /** Call before the capture thread starts; [metadata] is not volatile. */
-    fun useVoiceCommunicationSource() { metadata = "type=$type source=VOICE_COMMUNICATION $format" }
+    fun useVoiceCommunicationSource() = useSource("VOICE_COMMUNICATION")
+
+    fun useSource(source: String) { metadata = "type=$type source=$source $format" }
 
     fun reading() { readStart = nowNs() }
 

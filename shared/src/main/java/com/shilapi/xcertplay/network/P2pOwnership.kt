@@ -18,3 +18,10 @@ internal object P2pOwnership {
 }
 
 class P2pResetRequiredException : IOException("An existing Wi-Fi Direct connection needs a reset")
+
+/** 系统还挂着我们上次的 Wi-Fi 直连组，删了也不走（删除回 BUSY）。 */
+class P2pStaleGroupException : IOException(MESSAGE) {
+    companion object {
+        const val MESSAGE = "Wi-Fi Direct reset did not finish"
+    }
+}

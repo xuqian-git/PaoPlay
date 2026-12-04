@@ -49,7 +49,12 @@ object Iap2FrameFormatter {
                 lines = lines,
             )
         }
-        lines += "  raw-body=${hexPreview(frame.payload)}"
+        // 带 Wi-Fi 密码的报文不打原始字节，免得密码以十六进制落进日志。
+        lines += if (endpoint?.let(::carriesSecret) == true) {
+            "  raw-body=<redacted ${frame.payload.size}B>"
+        } else {
+            "  raw-body=${hexPreview(frame.payload)}"
+        }
 
         val endpointText = endpoint?.let { " ${it.name}" }.orEmpty()
         return buildString {
@@ -101,7 +106,9 @@ object Iap2FrameFormatter {
         parameters.asList().take(MAX_PARAMETERS).forEach { parameter ->
             val field = fields[parameter.id]
             val name = field?.name ?: "param"
-            val value = if (field == null) {
+            val value = if (field != null && isSecret(field)) {
+                "<redacted>"
+            } else if (field == null) {
                 formatOpaque(parameter.payload)
             } else {
                 formatKnown(parameter.payload, field, depth)
@@ -111,6 +118,15 @@ object Iap2FrameFormatter {
         if (parameters.size > MAX_PARAMETERS) {
             lines += "${indent(depth)}... ${parameters.size - MAX_PARAMETERS} more parameters"
         }
+    }
+
+    private fun isSecret(field: Iap2FieldSpec): Boolean =
+        field.name.contains("passphrase", ignoreCase = true) ||
+            field.name.contains("password", ignoreCase = true)
+
+    private fun carriesSecret(endpoint: com.shilapi.xcertplay.iap2.catalog.Iap2Endpoint): Boolean {
+        fun walk(specs: List<Iap2FieldSpec>): Boolean = specs.any { isSecret(it) || walk(it.children) }
+        return walk(endpoint.fields)
     }
 
     private fun formatKnown(

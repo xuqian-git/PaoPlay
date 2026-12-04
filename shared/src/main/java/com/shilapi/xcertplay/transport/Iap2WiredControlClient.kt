@@ -29,6 +29,7 @@ class Iap2WiredControlClient(
         vehicleStatusProvider: VehicleStatusProvider? = null,
         onIncoming: (Iap2Frame) -> Unit = {},
         onProgress: (String) -> Unit = {},
+        networkReopened: () -> Boolean = { false },
     ): Iap2WiredControlResult {
         require(availableCurrentMilliAmps in 0..0xffff) {
             "availableCurrentMilliAmps must be in 0..65535"
@@ -58,6 +59,8 @@ class Iap2WiredControlClient(
         var forwardedFrames = 0
         val rxLog = Iap2RxLog()
         var carPlayStartSessions = 0
+        var lastStartSessionNanos = 0L
+        var startSessionRetries = 0
         val location = Iap2LocationReporter(locationProvider, onProgress)
         val vehicleStatus = Iap2VehicleStatusReporter(vehicleStatusProvider, onProgress)
         try {
@@ -68,7 +71,23 @@ class Iap2WiredControlClient(
                 }
                 location.tick { send(it, deadlineNanos) }
                 vehicleStatus.tick { send(it, deadlineNanos) }
-                val pollTimeout = vehicleStatus.pollTimeout(location.pollTimeout(remaining))
+                // Some iPhones keep the NCM OUT pipe closed for ~15 s after CarPlayStartSession, so the
+                // neighbor advertisement for our address is lost and the phone gives up on AirPlay. When
+                // the pipe opens late, ask once more so the phone resolves us on the open link.
+                if (networkReopened() && stage == Iap2WiredControlStage.CARPLAY_START_SENT &&
+                    startSessionRetries < MAX_START_SESSION_RETRIES &&
+                    System.nanoTime() - lastStartSessionNanos >= LATE_NETWORK_NANOS
+                ) {
+                    send(carPlayStartSession(endpoint), deadlineNanos)
+                    startSessionRetries++
+                    lastStartSessionNanos = System.nanoTime()
+                    carPlayStartSessions++
+                    onProgress("iap2 tx=0x4301 carplay-start-session retry=$startSessionRetries after late NCM link")
+                }
+                val pollTimeout = minOf(
+                    vehicleStatus.pollTimeout(location.pollTimeout(remaining)),
+                    NETWORK_POLL_MILLIS,
+                )
                 val incoming = session.recv(pollTimeout)
                 if (incoming == null) {
                     if (session.isClosed) {
@@ -99,6 +118,7 @@ class Iap2WiredControlClient(
                         send(carPlayStartSession(endpoint), deadlineNanos)
                         stage = Iap2WiredControlStage.CARPLAY_START_SENT
                         carPlayStartSessions++
+                        lastStartSessionNanos = System.nanoTime()
                         onProgress("iap2 tx=0x4301 carplay-start-session")
                     }
 
@@ -134,6 +154,9 @@ class Iap2WiredControlClient(
         private const val MAX_TIMEOUT_MILLIS = 24 * 60 * 60 * 1_000L
         private const val MAX_RECV_TIMEOUT_MILLIS = 5 * 60 * 1_000L
         private const val NANOS_PER_MILLISECOND = 1_000_000L
+        private const val MAX_START_SESSION_RETRIES = 2
+        private const val LATE_NETWORK_NANOS = 5_000L * NANOS_PER_MILLISECOND
+        private const val NETWORK_POLL_MILLIS = 500L
 
         /** Exact LIVI wired PowerSourceUpdate encoding: current and the charge-if-powered flag. */
         fun powerSourceUpdate(availableCurrentMilliAmps: Int): Iap2Frame =

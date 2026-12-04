@@ -51,6 +51,10 @@ class NcmUsbBridge internal constructor(
     private var resyncCount = 0
     private var resyncReason: String? = null
     private var resyncSkipped = 0
+    private var rawChunkLogBudget = 8
+
+    /** Set when bulk OUT accepts data again after the phone kept it closed; read and cleared by the control loop. */
+    val outReopened = AtomicBoolean(false)
     private val readBuffer = ByteArray(READ_CHUNK_BYTES)
     // Bulk IN uses one persistent async request: bulkTransfer() pins its byte[] in a JNI critical
     // section for the whole wait, which blocks ART's GC thread flip and, with it, every other USB
@@ -110,6 +114,7 @@ class NcmUsbBridge internal constructor(
         }
         if (loggedWriteTimeout) {
             loggedWriteTimeout = false
+            outReopened.set(true)
             Log.i(IphoneCarPlayConfiguration.TAG, "ncm bulk-out became ready")
         }
     }
@@ -133,6 +138,10 @@ class NcmUsbBridge internal constructor(
                 val chunkLength =
                     readChunk((remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND)
                         ?: continue
+                if (rawChunkLogBudget > 0) {
+                    rawChunkLogBudget--
+                    Log.i(IphoneCarPlayConfiguration.TAG, "ncm raw in bytes=$chunkLength head=${readBuffer.copyOf(chunkLength).hex(120)}")
+                }
                 appendBuffered(readBuffer, chunkLength)
             }
         }
@@ -247,6 +256,9 @@ class NcmUsbBridge internal constructor(
             resyncCount++
             resyncReason = reason
             resyncSkipped = 0
+            if (resyncCount <= LOGGED_RESYNCS) {
+                Log.i(IphoneCarPlayConfiguration.TAG, "ncm resync start reason=$reason buffered=$bufferedSize head=${buffered.copyOf(bufferedSize).hex(48)}")
+            }
         }
         val next = (1..bufferedSize - NTH16_LENGTH).firstOrNull(::plausibleHeaderAt)
         // Without a header, keep the bytes that could still be the start of one.
@@ -471,6 +483,7 @@ class NcmUsbBridge internal constructor(
                     }
                     claimed.add(function.data)
                 }
+                forceNtb16(connection, function.control.id)
                 val altSelected = retryUsbSetup { connection.setInterface(function.data) }
                 Log.i(
                     IphoneCarPlayConfiguration.TAG,
@@ -482,6 +495,10 @@ class NcmUsbBridge internal constructor(
                         "Android could not select the NCM data alternate setting",
                     )
                 }
+                // Linux cdc_ncm always sets the receive filter after selecting the data alternate; some
+                // functions keep their OUT pipe closed until it arrives.
+                val filter = connection.controlTransfer(0x21, 0x43, 0x0e, function.control.id, null, 0, 500)
+                Log.i(IphoneCarPlayConfiguration.TAG, "ncm packet filter result=$filter")
                 Log.i(
                     IphoneCarPlayConfiguration.TAG,
                     "ncm status endpoint=${function.statusIn?.address?.let { "0x${it.toString(16)}" } ?: "none"}",
@@ -507,6 +524,32 @@ class NcmUsbBridge internal constructor(
                 if (error is IphoneUsbException) throw error
                 throw IphoneUsbException.DeviceUnavailable("Android NCM open failed", error)
             }
+        }
+
+        /**
+         * The function must be in 16-bit NTB mode; a host driver that ran before us may have left it in
+         * 32-bit mode, where every block fails the NTB16 parse. Logs the current state and asks for
+         * NTB16 when the function reports another format.
+         */
+        private fun forceNtb16(connection: UsbDeviceConnection, controlInterfaceId: Int) {
+            val params = ByteArray(28)
+            val paramsRead = connection.controlTransfer(0xa1, 0x80, 0, controlInterfaceId, params, params.size, 500)
+            val format = ByteArray(2)
+            val formatRead = connection.controlTransfer(0xa1, 0x83, 0, controlInterfaceId, format, format.size, 500)
+            val current = if (formatRead == 2) (format[0].toInt() and 0xff) or ((format[1].toInt() and 0xff) shl 8) else -1
+            Log.i(
+                IphoneCarPlayConfiguration.TAG,
+                "ncm ntb params read=$paramsRead raw=${params.take(maxOf(paramsRead, 0)).joinToString("") { "%02x".format(it.toInt() and 0xff) }} " +
+                    "format read=$formatRead current=$current",
+            )
+            if (current == 0) return
+            val set = connection.controlTransfer(0x21, 0x84, 0, controlInterfaceId, null, 0, 500)
+            val after = ByteArray(2)
+            val afterRead = connection.controlTransfer(0xa1, 0x83, 0, controlInterfaceId, after, after.size, 500)
+            Log.i(
+                IphoneCarPlayConfiguration.TAG,
+                "ncm set NTB16 result=$set now=${if (afterRead == 2) after[0].toInt() and 0xff else -1}",
+            )
         }
 
         private fun readNcmHostMac(connection: UsbDeviceConnection, controlInterfaceId: Int): ByteArray? {

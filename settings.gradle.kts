@@ -23,6 +23,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "xcertplay"
+include(":app")
 include(":common")
 include(":mobile")
 include(":automotive")

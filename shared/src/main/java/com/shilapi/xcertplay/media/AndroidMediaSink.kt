@@ -195,6 +195,8 @@ class AndroidMediaSink(
     private val onAudioDiagnostic: (String) -> Unit = {},
     /** True while any music ("media") audio stream is running; called from media threads. */
     private val onMediaAudioChanged: (Boolean) -> Unit = {},
+    /** The driver's microphone volume in percent, read when each microphone stream starts. */
+    private val microphoneGainPercent: () -> Int = { 100 },
     /** Opt-in call echo cancellation, replacing a controllable platform canceller while available. */
     private val callEchoCancellation: Boolean = false,
     /** Cut the bass that head units add when they play a call as music. */
@@ -528,10 +530,18 @@ class AndroidMediaSink(
             val speakerphoneCall = config.audioType == "telephony" &&
                 appContext != null && BydBluetoothSuspend.isSuspendedByUs(appContext)
             if (config.audioType == "telephony" && !speakerphoneCall) enterCommunicationMode(id)
+            val choice = MicrophoneChoiceStore.load(appContext)
+            val choiceDevice = appContext?.let { context -> choice?.device(context) }
             val uplink = microphoneUplinks.computeIfAbsent(id) {
                 MicrophoneUplink(config, onAudioDiagnostic,
+                    choice = choice,
+                    choiceDevice = choiceDevice,
                     speakerphoneCall = speakerphoneCall,
-                    echoReference = if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null)
+                    echoReference = if (callEchoCancellation && config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null,
+                    rawMicEchoReference = if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null,
+                    preferRawMic = DeadVoiceSource.isKnown(appContext),
+                    userGainPercent = runCatching(microphoneGainPercent).getOrDefault(100),
+                    onVoiceSourceDead = { DeadVoiceSource.remember(appContext) })
             }
             if (!uplink.start()) {
                 microphoneUplinks.remove(id, uplink)
@@ -670,8 +680,9 @@ class AndroidMediaSink(
         if (existing?.format == format) return existing
         existing?.close()
         // A replacement owns a fresh ring: the old worker can still finish a blocking write.
+        // Kept for every call: the raw-MIC fallback needs it even when the platform path cancels echo.
         // The car's phone audio state cancels the echo itself; a second canceller would work against it.
-        val echoReference = if (callEchoCancellation && format.audioType == TELEPHONY_AUDIO_TYPE && format.sampleRate > 0 &&
+        val echoReference = if (format.audioType == TELEPHONY_AUDIO_TYPE && format.sampleRate > 0 &&
             !PhoneAudioRoute.carPlayCallsUseCarAudio()) {
             EchoReference(format.sampleRate).also { callEchoReferences[id] = it }
         } else {
@@ -699,6 +710,28 @@ class AndroidMediaSink(
     private companion object {
         const val TELEPHONY_AUDIO_TYPE = "telephony"
     }
+}
+
+/**
+ * Remembers that this head unit's VOICE_COMMUNICATION/VOICE_RECOGNITION capture is a dead path, so
+ * later calls and Siri start on plain MIC instead of losing their first second to the probe again.
+ */
+internal object DeadVoiceSource {
+    private const val PREFS = "microphone_route"
+    private const val KEY = "voice_source_dead"
+    @Volatile private var known: Boolean? = null
+
+    fun isKnown(context: android.content.Context?): Boolean = known ?: (context?.let {
+        runCatching { prefs(it).getBoolean(KEY, false) }.getOrDefault(false)
+    } ?: false).also { known = it }
+
+    fun remember(context: android.content.Context?) {
+        known = true
+        context?.let { runCatching { prefs(it).edit().putBoolean(KEY, true).apply() } }
+    }
+
+    private fun prefs(context: android.content.Context) =
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
 }
 
 /** CarPlay's main screen stream type. */

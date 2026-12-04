@@ -9,6 +9,7 @@ import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import com.shilapi.xcertplay.network.P2pResetRequiredException
+import com.shilapi.xcertplay.network.P2pStaleGroupException
 import com.shilapi.xcertplay.network.WifiP2pGroupManager
 import org.junit.Assert.*
 import org.junit.Before
@@ -318,6 +319,37 @@ class WifiP2pGroupManagerTest {
         assertEquals(0, radio.removals)
     }
 
+    @Test fun stuckRetainedGroupStopsWithStaleGroupFailure() {
+        radio.group = radio.makeGroup(WifiP2pConfig.Builder().setNetworkName("DIRECT-owned-test")
+            .setPassphrase("test-generated-key").build())
+        context.getSharedPreferences("carplay_wifi_p2p", Context.MODE_PRIVATE).edit()
+            .putString("owned_ssid", "DIRECT-owned-test").commit()
+        radio.removeBusy = true
+        val logs = mutableListOf<String>()
+        WifiP2pGroupManager(context, logs::add).use { manager ->
+            assertTrue(failure { manager.start(10_000) } is P2pStaleGroupException)
+        }
+        assertEquals(2, radio.removals)
+        assertEquals(1, radio.cancels)
+        assertTrue(radio.requests.isEmpty())
+        assertTrue(logs.any { it.contains("stale group recovery failed") })
+    }
+
+    @Test fun retainedGroupIsRemovedAfterPendingConnectIsCancelled() {
+        radio.group = radio.makeGroup(WifiP2pConfig.Builder().setNetworkName("DIRECT-owned-test")
+            .setPassphrase("test-generated-key").build())
+        context.getSharedPreferences("carplay_wifi_p2p", Context.MODE_PRIVATE).edit()
+            .putString("owned_ssid", "DIRECT-owned-test").commit()
+        radio.removeBusy = true
+        radio.cancelUnblocksRemoval = true
+        val logs = mutableListOf<String>()
+        WifiP2pGroupManager(context, logs::add).use { manager ->
+            background { manager.start(10_000) }
+        }
+        assertEquals(1, radio.cancels)
+        assertTrue(logs.any { it.contains("stale group recovery succeeded") })
+    }
+
     @Test fun closeLeavesAnotherAppsReplacementGroupRunning() {
         val logs = mutableListOf<String>()
         val manager = WifiP2pGroupManager(context, logs::add)
@@ -426,6 +458,9 @@ class WifiP2pGroupManagerTest {
         var fixed24Only = false
         var allowed24 = setOf(2412, 2437, 2462)
         var reportedFrequency: Int? = null
+        var removeBusy = false
+        var cancelUnblocksRemoval = false
+        var cancels = 0
 
         @Implementation protected fun requestP2pState(channel: WifiP2pManager.Channel, listener: WifiP2pManager.P2pStateListener) {
             listener.onP2pStateAvailable(WifiP2pManager.WIFI_P2P_STATE_ENABLED)
@@ -457,8 +492,22 @@ class WifiP2pGroupManagerTest {
 
         @Implementation override fun removeGroup(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ActionListener) {
             removals++
+            if (removeBusy) {
+                listener.onFailure(WifiP2pManager.BUSY)
+                return
+            }
             group = null
             listener.onSuccess()
+        }
+
+        @Implementation protected fun cancelConnect(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ActionListener?) {
+            cancels++
+            if (cancelUnblocksRemoval) removeBusy = false
+            listener?.onSuccess()
+        }
+
+        @Implementation protected fun stopPeerDiscovery(channel: WifiP2pManager.Channel, listener: WifiP2pManager.ActionListener?) {
+            listener?.onSuccess()
         }
 
         fun makeGroup(config: WifiP2pConfig?) = WifiP2pGroup().apply {

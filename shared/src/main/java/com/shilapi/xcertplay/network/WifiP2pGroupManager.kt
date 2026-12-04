@@ -171,10 +171,20 @@ class WifiP2pGroupManager(
                 }
                 diagnostic("Wi-Fi P2P reclaiming retained owned group")
                 removeGroupBlocking(p2pChannel, existing.networkName)
-                val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
-                while (requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
-                    if (remainingNanos(removalDeadline) == 0L) throw IOException("Wi-Fi Direct reset did not finish")
-                    synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
+                if (!awaitGroupGone(attempt, p2pChannel, deadlineNanos)) {
+                    // 日志 1177：系统一直留着我们上次的组、删除回 BUSY。先把可能挂着的
+                    // 连接/搜索请求撤掉再删一次；还不行就只能让用户关开 Wi-Fi。
+                    diagnostic("Wi-Fi P2P stale group recovery cancelConnect=${
+                        failureText(p2pAction { p2pManager.cancelConnect(p2pChannel, it) })
+                    } stopPeerDiscovery=${
+                        failureText(p2pAction { p2pManager.stopPeerDiscovery(p2pChannel, it) })
+                    }")
+                    removeGroupBlocking(p2pChannel, existing.networkName)
+                    if (!awaitGroupGone(attempt, p2pChannel, deadlineNanos)) {
+                        diagnostic("Wi-Fi P2P stale group recovery failed")
+                        throw P2pStaleGroupException()
+                    }
+                    diagnostic("Wi-Fi P2P stale group recovery succeeded")
                 }
             }
 
@@ -893,6 +903,39 @@ class WifiP2pGroupManager(
         }
     }
 
+    private fun awaitGroupGone(attempt: StartAttempt, channel: WifiP2pManager.Channel, deadlineNanos: Long): Boolean {
+        val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
+        while (requestGroupInfo(attempt, channel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
+            if (remainingNanos(removalDeadline) == 0L) return false
+            synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
+        }
+        return true
+    }
+
+    /** 发一个 P2P 动作并等回调；返回 null 表示成功，否则是失败码（超时记 -1）。 */
+    private fun p2pAction(issue: (WifiP2pManager.ActionListener) -> Unit): Int? {
+        val result = AtomicReference<Int?>(-1)
+        val latch = CountDownLatch(1)
+        try {
+            issue(object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { result.set(null); latch.countDown() }
+                override fun onFailure(reason: Int) { result.set(reason); latch.countDown() }
+            })
+            latch.await(P2P_ACTION_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Wi-Fi P2P action could not be issued", failure)
+        }
+        return result.get()
+    }
+
+    private fun failureText(code: Int?): String = when (code) {
+        null -> "ok"
+        -1 -> "timeout"
+        else -> failureReason(code)
+    }
+
     private fun waitNanos(nanos: Long) {
         val millis = nanos / NANOS_PER_MILLISECOND
         val remainder = (nanos % NANOS_PER_MILLISECOND).toInt()
@@ -946,6 +989,7 @@ class WifiP2pGroupManager(
         const val TAG = "xcertplay-usb"
         const val NANOS_PER_MILLISECOND = 1_000_000L
         const val REMOVE_GROUP_TIMEOUT_MILLIS = 2_000L
+        const val P2P_ACTION_TIMEOUT_MILLIS = 1_000L
         const val UNKNOWN_CHANNEL = 0
         val REQUEST_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(500)
         const val TOKEN_ALPHABET =

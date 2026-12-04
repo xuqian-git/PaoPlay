@@ -152,8 +152,9 @@ class ExistingWifiManager(
     private fun security(): Iap2WirelessSecurity =
         if (passphrase.isEmpty()) Iap2WirelessSecurity.NONE else Iap2WirelessSecurity.WPA_WPA2
 
+    // 跑跑容器把 getConnectionInfo 的网络名换成了 BlackBox_Wifi，当作读不到，不拿它比对。
     private fun readableSsid(info: WifiInfo?): String? = info?.ssid?.removeSurrounding("\"")
-        ?.takeUnless { it == WifiManager.UNKNOWN_SSID || it.isEmpty() }
+        ?.takeUnless { it == WifiManager.UNKNOWN_SSID || it.isEmpty() || it == "BlackBox_Wifi" }
 
     private fun accessPointAddress(text: String?): ByteArray? {
         if (text == null || !text.matches(Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}"))) return null

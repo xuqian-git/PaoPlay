@@ -1,3 +1,61 @@
+# PaoPlay
+
+**有线 / 无线 CarPlay，装在「跑跑桌面」的分区里用。**
+
+PaoPlay 是 [DiPlay](https://github.com/shihabal3amri/DiPlay)（GPL-3.0）的派生版本，包名 `com.paopao.play`，
+代码在新增的 `:app` 模块里，协议层沿用上游的 `:shared` / `:common`。上游基点是 0.2.19 之后的 `c30d3f0d`。
+
+[English](README.md) · 简体中文 · [繁體中文](README.zh-TW.md)
+
+## 和上游的区别
+
+- 新的向导式界面：选连接方式（有线、Wi-Fi 直连、车机热点、同一 Wi-Fi）→ 连接 → 设置。
+- 作为跑跑桌面容器里的一个分区应用运行：分区大小变化时可以只换显示区域不重连，也可以自动重连。
+- 仪表屏归谁由跑跑桌面安排，PaoPlay 按桌面给的区域开窗口。
+- 有线：兼容把 NCM 留在 32 位模式的车机；有线用的 VPN 不再影响其它应用上网。
+- 通话 / Siri：车机「通话」音源录不到声音时自动换普通麦克风（合单声道 + 回声消除 + 增益），可选通话走手机蓝牙，另有麦克风调试页。
+- 无线：音乐数据包按序号重排后再解码；Wi-Fi 直连残留组删不掉时的处理；拖分区后重连等旧会话收尾。
+- 失去媒体焦点时暂停 iPhone；没有车机麦克风时不抢媒体焦点。
+
+不在分区里时也能单独全屏使用。
+
+## 构建
+
+工具链同上游（JDK 25、Android SDK Platform 37、Build-Tools 36.0.0、NDK 28.2.13676358），见 [docs/BUILD.md](docs/BUILD.md)。
+
+```sh
+./gradlew :app:assembleDebug
+PAOPLAY_AUTH_ASSETS_DIR=/绝对路径/auth-assets ./gradlew :app:assembleRelease
+```
+
+### 认证文件不在仓库里
+
+和上游一样，配件认证身份**不进 git**，源码直接编出来的安装包连不上 iPhone。
+自己编译时准备一个目录，结构如下，再用环境变量 `PAOPLAY_AUTH_ASSETS_DIR` 指过去：
+
+```text
+auth-assets/
+└── offline-mfi/
+    ├── identity.pk8
+    └── certificate.p7b
+```
+
+文件怎么来、有什么限制，见 [docs/BUILD.md](docs/BUILD.md) 和 [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)。
+本项目不是苹果认证产品，与 Apple 没有关联。
+
+### 签名
+
+正式包签名用环境变量 `PAOPLAY_KEYSTORE_PATH`、`PAOPLAY_KEYSTORE_PASSWORD`、`PAOPLAY_KEY_ALIAS`、`PAOPLAY_KEY_PASSWORD`；
+不设就用调试证书签。
+
+## 许可
+
+GPL-3.0，见 [LICENSE](LICENSE)。上游 xcertplay、DiPlay、DiAuto 的版权声明全部保留，见 [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)。
+
+---
+
+> 以下是上游 DiPlay 的原始说明，原样保留。 / The upstream DiPlay README follows, unchanged.
+
 # DiPlay
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)

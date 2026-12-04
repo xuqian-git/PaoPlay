@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PaoPlay</string>
+    <!-- CarPlay 里「回到车机」那个图标下面的字 -->
+    <string name="oem_label">PaoPlay</string>
+</resources>

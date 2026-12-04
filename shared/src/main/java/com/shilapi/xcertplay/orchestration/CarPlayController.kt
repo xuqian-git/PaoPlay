@@ -259,6 +259,9 @@ class CarPlayController(
 
     /** Video in car; set before [start] to offer it to the iPhone (with AirPlayConfig.videoInCar). */
     @Volatile var videoListener: CarPlayVideoListener? = null
+
+    /** Replaces the head-unit home screen when the user taps the car icon in CarPlay. */
+    @Volatile var hostUiHandler: (() -> Unit)? = null
     @Volatile private var videoGate: VideoInCarGate? = null
 
     /** Answers the iPhone on a video in car remote control session; a network write, any thread. */
@@ -362,6 +365,12 @@ class CarPlayController(
             uiListener?.onSessionEnded(session)
         }
 
+        // The wireless run wraps this listener and reports the first frame itself; the wired run
+        // relies on this forward, or the UI never learns that the picture is up.
+        override fun onVideoFrameRendered(session: AirPlaySession) {
+            if (activeSession === session) uiListener?.onVideoFrameRendered(session)
+        }
+
         override fun onTransportError(message: String) {
             debugLog("AirPlay transport error: $message")
             uiListener?.onTransportError(message)
@@ -378,6 +387,12 @@ class CarPlayController(
         // The user tapped the car icon in CarPlay: show the head unit's own menu, like its Home button.
         // The session keeps running in the background, so returning to DiPlay resumes CarPlay.
         override fun onHostUiRequested(session: AirPlaySession) {
+            hostUiHandler?.let { handler ->
+                debugLog("CarPlay requested the car UI; handing it to the host app")
+                handler()
+                uiListener?.onHostUiRequested(session)
+                return
+            }
             debugLog("CarPlay requested the car UI; opening the head-unit home screen")
             runCatching {
                 appContext.startActivity(
@@ -2246,6 +2261,7 @@ class CarPlayController(
                     if (message.startsWith(START_SESSION_PROGRESS)) wiredDeviceName?.let(WiredSessionMemory::started)
                     debugLog("wired $message")
                 },
+                networkReopened = { ncm.outReopened.getAndSet(false) && activeSession == null },
             )
             onStatus(
                 when (result.terminal) {

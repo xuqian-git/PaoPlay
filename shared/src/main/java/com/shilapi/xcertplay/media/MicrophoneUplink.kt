@@ -31,6 +31,21 @@ internal class MicrophoneUplink(
     private val speakerphoneCall: Boolean = false,
     /** The call's far-end audio; when set, telephony capture runs DiPlay's own echo canceller. */
     private val echoReference: EchoReference? = null,
+    /**
+     * The call's far-end audio for the raw-MIC fallback only. Head units whose voice sources deliver
+     * digital silence give no platform echo cancellation on MIC, so the fallback runs Speex on this.
+     */
+    private val rawMicEchoReference: EchoReference? = null,
+    /** This head unit's voice sources were found dead before: capture plain MIC from the start. */
+    private val preferRawMic: Boolean = false,
+    /** Called once when a voice source is found dead, so the caller can remember it for this car. */
+    private val onVoiceSourceDead: () -> Unit = {},
+    /** The microphone the driver picked in the microphone test; it replaces the automatic choice. */
+    private val choice: MicrophoneChoice? = null,
+    /** [choice]'s input device, resolved by the caller; null records from the system default. */
+    private val choiceDevice: android.media.AudioDeviceInfo? = null,
+    /** The driver's uplink volume, applied last so the far end hears it whatever path captured it. */
+    userGainPercent: Int = 100,
     private val echoCancellerFactory: (Int, Int, Int) -> CallEchoCanceller? = { frame, rate, tail ->
         SpeexEchoCanceller.create(frame, rate, tail)
     },
@@ -54,19 +69,26 @@ internal class MicrophoneUplink(
     @Volatile private var opusEncoder: MicrophoneOpusEncoder? = null
     @Volatile private var effects: List<AudioEffect> = emptyList()
     @Volatile private var echoCanceller: CallEchoCanceller? = null
+    /** The far end the active canceller works against. */
+    private val userGain = userGainPercent.coerceIn(MIN_USER_GAIN_PERCENT, MAX_USER_GAIN_PERCENT) / 100.0
+    @Volatile private var activeEchoReference: EchoReference? = echoReference
+    /** Channels the recorder delivers; a mono stream captured as stereo is downmixed before framing. */
+    @Volatile private var captureChannels = config.channels
+    /** Capturing plain MIC because the voice source was silent: no platform processing, so gain is ours. */
+    @Volatile private var rawMic = false
+    /** Capturing with the driver's [choice]: never second-guessed by the dead-source probe. */
+    @Volatile private var chosenMic = false
+    /** Counted in [MicrophoneUse] from a successful start until release. */
+    private val counted = AtomicBoolean(false)
+    private var gain: MicrophoneGain? = null
     private var thread: Thread? = null
 
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
 
-        val channelMask = if (config.channels >= 2) {
-            AndroidAudioFormat.CHANNEL_IN_STEREO
-        } else {
-            AndroidAudioFormat.CHANNEL_IN_MONO
-        }
         val minBuffer = AudioRecord.getMinBufferSize(
             config.sampleRate,
-            channelMask,
+            channelMask(config.channels),
             AndroidAudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuffer <= 0) {
@@ -106,12 +128,19 @@ internal class MicrophoneUplink(
             Log.i(TAG, message)
             runCatching { onDiagnostic(message) }
         }
-        val bufferSize = maxOf(minBuffer * 2, config.frameBytes * 4)
         // Some head units throw on VOICE_RECOGNITION at build(); VOICE_COMMUNICATION works there.
-        val nextRecorder = createRecorder(source, channelMask, bufferSize)
+        val chosen = if (choice != null && !speakerphoneCall) openChosen(minBuffer) else null
+        val remembered = if (chosen == null && preferRawMic && config.audioType in VOICE_TYPES && !speakerphoneCall) {
+            openRawMic(minBuffer)
+        } else {
+            null
+        }
+        val nextRecorder = chosen
+            ?: remembered
+            ?: openRecorder(source, minBuffer)
             ?: if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
                 stats.useVoiceCommunicationSource()
-                createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, channelMask, bufferSize)
+                openRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, minBuffer)
             } else {
                 null
             }
@@ -139,16 +168,19 @@ internal class MicrophoneUplink(
         socket = nextSocket
         opusEncoder = nextEncoder
         return try {
-            if (config.audioType == "telephony") {
+            if (config.audioType == "telephony" && !rawMic) {
                 echoCanceller = createEchoCanceller()
                 if (!speakerphoneCall) effects = voiceEffects(nextRecorder.audioSessionId)
                 if (echoReference != null) {
                     Log.i(TAG, "microphone echo canceller enabled=${echoCanceller != null} tail=${ECHO_TAIL_MILLIS}ms")
                 }
+            } else if (rawMic) {
+                prepareRawMicProcessing()
             }
             nextRecorder.startRecording()
             stats.started(routeType(nextRecorder))
-            thread = Thread({ capture(nextRecorder, nextSocket) }, "carplay-mic").apply {
+            if (counted.compareAndSet(false, true)) MicrophoneUse.active.incrementAndGet()
+            thread = Thread({ capture(nextRecorder, nextSocket, minBuffer) }, "carplay-mic").apply {
                 isDaemon = true
                 start()
             }
@@ -161,7 +193,70 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun createRecorder(source: Int, channelMask: Int, bufferSize: Int): AudioRecord? {
+    /**
+     * Opens [source] with the stream's channel count, or MIC as stereo for a mono stream: some head
+     * units only open their cabin microphone as a pair and refuse a mono MIC recorder outright.
+     */
+    private fun openRecorder(source: Int, minBuffer: Int): AudioRecord? {
+        createRecorder(source, config.channels, minBuffer)?.let {
+            captureChannels = config.channels
+            return it
+        }
+        if (config.channels != 1 || source != MediaRecorder.AudioSource.MIC) return null
+        return createRecorder(source, 2, minBuffer)?.also {
+            captureChannels = 2
+            report("Microphone: source=${sourceName(source)} opened as stereo, downmixing to mono")
+        }
+    }
+
+    /** Opens the driver's [choice]; null falls back to the automatic choice. */
+    private fun openChosen(minBuffer: Int): AudioRecord? {
+        val choice = choice ?: return null
+        val channels = if (config.channels == 1) choice.channels else config.channels
+        val recorder = createRecorder(choice.source, channels, minBuffer)
+        if (recorder == null) {
+            report("Microphone: chosen ${choice.describe()} did not open; using the automatic choice")
+            return null
+        }
+        if (choiceDevice != null && !runCatching { recorder.setPreferredDevice(choiceDevice) }.getOrDefault(false)) {
+            report("Microphone: chosen device ${choiceDevice.type}/${choiceDevice.address} not accepted")
+        }
+        captureChannels = channels
+        chosenMic = true
+        rawMic = choice.needsOwnProcessing
+        stats.useSource(sourceName(choice.source))
+        report("Microphone: chosen type=${config.audioType} ${choice.describe()} deviceFound=${choiceDevice != null}")
+        return recorder
+    }
+
+    private fun openRawMic(minBuffer: Int): AudioRecord? =
+        openRecorder(MediaRecorder.AudioSource.MIC, minBuffer)?.also {
+            rawMic = true
+            stats.useSource("MIC")
+            report("Microphone: fallback type=${config.audioType} source=MIC channels=$captureChannels " +
+                "remembered=$preferRawMic")
+        }
+
+    /** Plain MIC has no platform echo cancellation or level control; Speex and [MicrophoneGain] stand in. */
+    private fun prepareRawMicProcessing() {
+        effects.forEach(::releaseEffect)
+        effects = emptyList()
+        echoCanceller?.close()
+        echoCanceller = null
+        activeEchoReference = null
+        if (config.audioType == "telephony") {
+            val reference = rawMicEchoReference ?: echoReference
+            activeEchoReference = reference
+            echoCanceller = createEchoCanceller(reference)
+            Log.i(TAG, "microphone raw MIC echo canceller enabled=${echoCanceller != null}")
+        }
+        gain = MicrophoneGain()
+    }
+
+    private fun createRecorder(source: Int, channels: Int, minBuffer: Int): AudioRecord? {
+        val channelMask = channelMask(channels)
+        val bufferSize = maxOf(minBuffer * 2 * channels / config.channels.coerceAtLeast(1),
+            config.frameBytes * 4 * channels / config.channels.coerceAtLeast(1))
         val recorder = try {
             AudioRecord.Builder()
                 .setAudioSource(source)
@@ -188,8 +283,8 @@ internal class MicrophoneUplink(
         return recorder
     }
 
-    private fun createEchoCanceller(): CallEchoCanceller? {
-        val reference = echoReference ?: return null
+    private fun createEchoCanceller(reference: EchoReference? = echoReference): CallEchoCanceller? {
+        if (reference == null) return null
         if (config.channels != 1 || config.sampleRate != reference.sampleRate) {
             Log.i(TAG, "microphone echo canceller skipped rate=${config.sampleRate} channels=${config.channels}")
             return null
@@ -270,24 +365,49 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
+    private fun capture(initialRecorder: AudioRecord, socket: DatagramSocket, minBuffer: Int) {
         val frame = ByteArray(config.frameBytes)
-        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
+        // Room for a stereo read of a mono stream; downmixing halves it in place.
+        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES) * 2)
         val counters = MicrophoneCounters()
+        var recorder = initialRecorder
         val routeInfo = { routeType(recorder) }
         var canceller = echoCanceller
-        val clock = canceller?.let { CaptureClock(config.sampleRate) }
-        val reference = canceller?.let { ShortArray(it.frameSamples) }
+        var clock = canceller?.let { CaptureClock(config.sampleRate) }
+        var reference = canceller?.let { ShortArray(it.frameSamples) }
+        // A voice source that only ever yields exact zeros is a dead path, not a quiet cabin.
+        val silenceProbe = if (!rawMic && !chosenMic && !speakerphoneCall && config.audioType in VOICE_TYPES) {
+            DeadSourceProbe(config.sampleRate * SILENCE_PROBE_MILLIS / 1000)
+        } else {
+            null
+        }
         var filled = 0
+        val level = MicrophoneLevel(config.sampleRate * LEVEL_REPORT_MILLIS / 1000)
         var readRestarts = 0
         var noAudioRestarts = 0
         var lastAudioNs = System.nanoTime()
         try {
             while (running.get()) {
                 stats.reading()
-                val count = recorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
+                val channels = captureChannels
+                val readBytes = if (channels == config.channels) readBuffer.size / 2 else readBuffer.size
+                var count = recorder.read(readBuffer, 0, readBytes - readBytes % (2 * channels), AudioRecord.READ_BLOCKING)
                 stats.read(count)
+                if (count > 0 && channels == 2 && config.channels == 1) count = downmixToMono(readBuffer, count)
                 if (count > 0) clock?.read(recorder, count / 2)
+                if (count > 0 && rawMic) level.offer(readBuffer, count)
+                if (count > 0 && silenceProbe != null && !rawMic && silenceProbe.offer(readBuffer, count)) {
+                    runCatching(onVoiceSourceDead)
+                    val next = switchToRawMic(recorder, minBuffer, silenceProbe.peak)
+                    if (next != null) {
+                        recorder = next
+                        canceller = echoCanceller
+                        clock = canceller?.let { CaptureClock(config.sampleRate) }
+                        reference = canceller?.let { ShortArray(it.frameSamples) }
+                        filled = 0
+                        continue
+                    }
+                }
                 if (count < 0) {
                     if (running.get()) {
                         Log.e(TAG, "microphone read failed code=$count")
@@ -334,9 +454,10 @@ internal class MicrophoneUplink(
                     filled += copied
                     offset += copied
                     if (filled == frame.size) {
+                        gain?.preamplify(frame)
                         if (canceller != null && clock != null && reference != null) {
                             // Ask slightly ahead of the frame so speaker latency the clock misses stays inside the tail.
-                            echoReference?.read(reference, clock.frameEndNs(offset / 2) + ECHO_REFERENCE_LEAD_NS)
+                            activeEchoReference?.read(reference, clock.frameEndNs(offset / 2) + ECHO_REFERENCE_LEAD_NS)
                             val processed = try {
                                 canceller.process(frame, reference)
                             } catch (error: RuntimeException) {
@@ -351,11 +472,14 @@ internal class MicrophoneUplink(
                                 canceller = null
                             }
                         }
+                        gain?.process(frame)
+                        if (userGain != 1.0) scalePcm16(frame, userGain)
                         stats.level(frame)
                         sendFrame(socket, counters, frame)
                         filled = 0
                     }
                 }
+                if (rawMic) level.report(gain)?.let(::report)
                 stats.flush(routeType = routeInfo)
             }
         } catch (error: Exception) {
@@ -368,6 +492,46 @@ internal class MicrophoneUplink(
             running.set(false)
             release()
         }
+    }
+
+    /** Replaces a digitally silent voice recorder with plain MIC; null keeps the current one. */
+    private fun switchToRawMic(current: AudioRecord, minBuffer: Int, peak: Int): AudioRecord? {
+        report("Microphone: source=${sourceName(current.audioSource)} peak=$peak " +
+            "for ${SILENCE_PROBE_MILLIS}ms; dead path, switching to MIC")
+        val next = openRawMic(minBuffer)
+        if (next == null) {
+            captureChannels = config.channels
+            return null
+        }
+        synchronized(this) {
+            if (!running.get()) {
+                next.release()
+                return null
+            }
+            try {
+                current.stop()
+            } catch (_: Exception) {
+                // Best effort; release below is authoritative.
+            }
+            current.release()
+            recorder = next
+            prepareRawMicProcessing()
+        }
+        return try {
+            next.startRecording()
+            stats.started(routeType(next))
+            next
+        } catch (error: Exception) {
+            Log.e(TAG, "microphone MIC fallback failed", error)
+            stats.failure(MicrophoneFailureStage.RECORDING, error)
+            running.set(false)
+            null
+        }
+    }
+
+    private fun report(message: String) {
+        Log.i(TAG, message)
+        runCatching { onDiagnostic(message) }
     }
 
     private fun restartRecording(recorder: AudioRecord): Boolean = try {
@@ -476,6 +640,7 @@ internal class MicrophoneUplink(
     @Synchronized
     private fun release() {
         running.set(false)
+        if (counted.compareAndSet(true, false)) MicrophoneUse.active.decrementAndGet()
         val currentEffects = effects
         effects = emptyList()
         currentEffects.forEach(::releaseEffect)
@@ -511,6 +676,165 @@ internal class MicrophoneUplink(
         const val NO_AUDIO_RESTART_MILLIS = 1_000L
         const val MAX_NO_AUDIO_RESTARTS = 3
         const val EMPTY_READ_PAUSE_MILLIS = 5L
+        const val SILENCE_PROBE_MILLIS = 1_000
+        const val MIN_USER_GAIN_PERCENT = 80
+        const val MAX_USER_GAIN_PERCENT = 200
+        const val LEVEL_REPORT_MILLIS = 5_000
+        val VOICE_TYPES = setOf("telephony", "speechrecognition")
+
+        fun channelMask(channels: Int) = if (channels >= 2) {
+            AndroidAudioFormat.CHANNEL_IN_STEREO
+        } else {
+            AndroidAudioFormat.CHANNEL_IN_MONO
+        }
+
+        fun sourceName(source: Int) = when (source) {
+            MediaRecorder.AudioSource.MIC -> "MIC"
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+            MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER"
+            MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+            else -> source.toString()
+        }
+    }
+}
+
+/** Multiplies PCM16LE [pcm] in place by [factor], clamping at full scale. */
+internal fun scalePcm16(pcm: ByteArray, factor: Double) {
+    for (i in 0 until pcm.size / 2) {
+        val v = (pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xff)
+        val out = (v * factor).toInt().coerceIn(-32_768, 32_767)
+        pcm[2 * i] = out.toByte()
+        pcm[2 * i + 1] = (out shr 8).toByte()
+    }
+}
+
+/** Averages interleaved stereo PCM16LE in [pcm] into mono at its start; returns the mono byte count. */
+internal fun downmixToMono(pcm: ByteArray, stereoBytes: Int): Int {
+    val frames = stereoBytes / 4
+    for (i in 0 until frames) {
+        val left = (pcm[4 * i + 1].toInt() shl 8) or (pcm[4 * i].toInt() and 0xff)
+        val right = (pcm[4 * i + 3].toInt() shl 8) or (pcm[4 * i + 2].toInt() and 0xff)
+        val mixed = (left + right) shr 1
+        pcm[2 * i] = mixed.toByte()
+        pcm[2 * i + 1] = (mixed shr 8).toByte()
+    }
+    return frames * 2
+}
+
+/**
+ * True once [limitSamples] mono samples never rose above [deadPeak]. A live cabin microphone idles
+ * hundreds above zero even through platform noise suppression; a dead voice path stays within a few
+ * counts of it. Any louder sample ends the probe.
+ */
+internal class DeadSourceProbe(private val limitSamples: Int, private val deadPeak: Int = DEAD_PEAK) {
+    private var samples = 0
+    private var done = false
+    var peak = 0
+        private set
+
+    fun offer(pcm: ByteArray, bytes: Int): Boolean {
+        if (done) return false
+        for (i in 0 until bytes / 2) {
+            val v = kotlin.math.abs((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xff))
+            if (v > peak) peak = v
+            if (v > deadPeak) {
+                done = true
+                return false
+            }
+        }
+        samples += bytes / 2
+        if (samples < limitSamples) return false
+        done = true
+        return true
+    }
+
+    private companion object {
+        const val DEAD_PEAK = 32
+    }
+}
+
+/** Peak and RMS of raw MIC capture before gain, reported every [windowSamples]. Counters only. */
+internal class MicrophoneLevel(private val windowSamples: Int) {
+    private var samples = 0
+    private var peak = 0
+    private var sumSq = 0.0
+
+    fun offer(pcm: ByteArray, bytes: Int) {
+        for (i in 0 until bytes / 2) {
+            val v = (pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xff)
+            peak = maxOf(peak, kotlin.math.abs(v))
+            sumSq += v.toDouble() * v
+        }
+        samples += bytes / 2
+    }
+
+    fun report(gain: MicrophoneGain?): String? {
+        if (samples < windowSamples) return null
+        val message = "Microphone: level source=MIC peak=$peak rms=${kotlin.math.sqrt(sumSq / samples).toInt()} " +
+            "gain=${gain?.let { String.format(java.util.Locale.ROOT, "%.1f", it.totalGain) } ?: "none"}"
+        samples = 0
+        peak = 0
+        sumSq = 0.0
+        return message
+    }
+}
+
+/**
+ * Gain for an unprocessed cabin microphone, whose speech arrives tens of dB below a phone's.
+ * [preamplify] lifts the raw capture by a fixed [preGain] before echo cancellation and denoising,
+ * which misjudge speech that sits near the bottom of the 16-bit range. [process] then levels speech
+ * toward [targetRms] with up to [maxGain] more. Frames near the tracked noise floor keep the current
+ * gain, so pauses do not pump the cabin noise up.
+ */
+internal class MicrophoneGain(
+    private val preGain: Double = 8.0,
+    private val targetRms: Double = 3_000.0,
+    private val maxGain: Double = 8.0,
+) {
+    var gain = 1.0
+        private set
+    val totalGain: Double get() = preGain * gain
+    private var noiseFloor = -1.0
+
+    fun preamplify(frame: ByteArray) = scale(frame, preGain)
+
+    fun process(frame: ByteArray) {
+        val samples = frame.size / 2
+        if (samples == 0) return
+        var sumSq = 0.0
+        var peak = 0
+        for (i in 0 until samples) {
+            val v = (frame[2 * i + 1].toInt() shl 8) or (frame[2 * i].toInt() and 0xff)
+            sumSq += v.toDouble() * v
+            peak = maxOf(peak, kotlin.math.abs(v))
+        }
+        val rms = kotlin.math.sqrt(sumSq / samples)
+        // Follow the floor down at once, up by about 10% a second.
+        noiseFloor = if (noiseFloor < 0 || rms < noiseFloor) rms else noiseFloor * NOISE_RISE
+        if (rms >= maxOf(MIN_SPEECH_RMS, noiseFloor * SPEECH_OVER_NOISE)) {
+            val desired = (targetRms / rms).coerceIn(1.0, maxGain)
+            // Fall fast on loud speech, rise slowly so one quiet word does not blow up the next.
+            gain += (desired - gain) * if (desired < gain) 0.5 else 0.05
+        }
+        scale(frame, if (peak > 0) minOf(gain, LIMIT / peak) else gain)
+    }
+
+    private fun scale(frame: ByteArray, factor: Double) {
+        if (factor == 1.0) return
+        for (i in 0 until frame.size / 2) {
+            val v = (frame[2 * i + 1].toInt() shl 8) or (frame[2 * i].toInt() and 0xff)
+            val out = (v * factor).toInt().coerceIn(-32_768, 32_767)
+            frame[2 * i] = out.toByte()
+            frame[2 * i + 1] = (out shr 8).toByte()
+        }
+    }
+
+    private companion object {
+        const val LIMIT = 30_000.0
+        const val MIN_SPEECH_RMS = 200.0
+        const val SPEECH_OVER_NOISE = 2.0
+        const val NOISE_RISE = 1.002
     }
 }
 

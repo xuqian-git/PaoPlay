@@ -56,6 +56,8 @@ class AudioStream(
     private var dataThread: Thread? = null
     private var controlThread: Thread? = null
     private var started = false
+    /** Only the data thread touches it. */
+    private val reorder = RtpReorderBuffer<Pair<ByteArray, Int>>()
 
     fun listen(listener: Listener): Pair<Int, Int> {
         val data = bindAnyPort()
@@ -162,15 +164,19 @@ class AudioStream(
                     android.util.Log.i(
                         TAG,
                         "audio stream type=$streamType decrypted=$decryptedNumber " +
-                            "authFailures=${authenticationFailures.get()}",
+                            "authFailures=${authenticationFailures.get()} " +
+                            "reorderSkipped=${reorder.skipped} reorderDropped=${reorder.dropped}",
                     )
                 }
                 listener.onPacket(wire, rtp, sample, null)
-                if (!started) {
-                    started = true
-                    listener.onStarted(sample)
+                val sequence = ((wire[2].toInt() and 0xff) shl 8) or (wire[3].toInt() and 0xff)
+                for ((orderedRtp, orderedSample) in reorder.offer(sequence, rtp to sample)) {
+                    if (!started) {
+                        started = true
+                        listener.onStarted(orderedSample)
+                    }
+                    listener.onRtp(orderedRtp, orderedSample)
                 }
-                listener.onRtp(rtp, sample)
                 stats.processed()
             }
         } finally { stats.flush(ended = true) }

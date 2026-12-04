@@ -117,7 +117,7 @@ class ManualHotspotManager(
             connectionFrequencyMHz = connectionFrequency,
             scanFrequencyMHz = scanFrequency,
             apFrequencyMHz = apConfiguration?.frequencyMHz,
-        )
+        ).takeIf { it > 0 } ?: expectedChannel // 车机藏起热点配置时读不到信道，用设置里的信道兜底（未设置仍为 0=自动）
         val frequencyMHz = when {
             apConfiguration?.frequencyMHz != null -> apConfiguration.frequencyMHz
             connectionFrequency != null -> connectionFrequency

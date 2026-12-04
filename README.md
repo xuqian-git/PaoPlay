@@ -1,3 +1,50 @@
+# PaoPlay
+
+**Wired and wireless CarPlay, running as a pane inside the PaoPao car launcher.**
+
+PaoPlay is a fork of [DiPlay](https://github.com/shihabal3amri/DiPlay) (GPL-3.0), application id `com.paopao.play`.
+Its code lives in the added `:app` module and reuses upstream's `:shared` / `:common` protocol layers.
+The upstream base is `c30d3f0d`, shortly after 0.2.19.
+
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
+
+## What differs from upstream
+
+- A new wizard-style UI: pick a connection (wired, Wi-Fi Direct, car hotspot, same Wi-Fi), connect, settings.
+- Runs as a pane app inside the PaoPao launcher's app container; a pane resize either switches the CarPlay view area without reconnecting or reconnects automatically.
+- The launcher decides who owns the instrument cluster; PaoPlay opens its cluster window in the region it is given.
+- Wired: works on head units that leave NCM in 32-bit mode; the wired-session VPN no longer cuts other apps off the network.
+- Calls / Siri: falls back to the plain microphone (downmix, echo cancellation, gain) when the voice-call source records silence; optional calls over phone Bluetooth; a microphone test page.
+- Wireless: audio packets are reordered by sequence number before decoding; handling of a stale Wi-Fi Direct group; reconnect after a resize waits for the old session to finish.
+- Pauses the iPhone on media-focus loss; does not take media focus when no car microphone is reported.
+
+It also runs standalone, full screen.
+
+## Build
+
+Same toolchain as upstream (JDK 25, Android SDK Platform 37, Build-Tools 36.0.0, NDK 28.2.13676358); see [docs/BUILD.md](docs/BUILD.md).
+
+```sh
+./gradlew :app:assembleDebug
+PAOPLAY_AUTH_ASSETS_DIR=/absolute/path/auth-assets ./gradlew :app:assembleRelease
+```
+
+As upstream, the accessory authentication identity is **not in git**; an APK built from source alone cannot authenticate
+with an iPhone. Supply a directory containing `offline-mfi/identity.pk8` and `offline-mfi/certificate.p7b` through
+`PAOPLAY_AUTH_ASSETS_DIR`. See [docs/BUILD.md](docs/BUILD.md) and [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
+This is not an Apple-certified product and has no affiliation with Apple.
+
+Release signing reads `PAOPLAY_KEYSTORE_PATH`, `PAOPLAY_KEYSTORE_PASSWORD`, `PAOPLAY_KEY_ALIAS` and `PAOPLAY_KEY_PASSWORD`;
+without them the release build is debug-signed.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE). Notices from xcertplay, DiPlay and DiAuto are preserved in [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
+
+---
+
+> 以下是上游 DiPlay 的原始说明，原样保留。 / The upstream DiPlay README follows, unchanged.
+
 # DiPlay
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)

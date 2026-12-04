@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PaoPlay" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:colorBackground">#FF0E1013</item>
+        <item name="android:colorAccent">#FF3D7EFF</item>
+        <item name="android:statusBarColor">#FF0E1013</item>
+        <item name="android:navigationBarColor">#FF0E1013</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.PaoPlay.Cluster" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>
